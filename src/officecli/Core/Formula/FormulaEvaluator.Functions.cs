@@ -187,7 +187,7 @@ internal partial class FormulaEvaluator
             "RIGHT" => FR_S(str(0).Length >= (int)num(1) ? str(0)[^(int)num(1)..] : str(0)),
             "MID" => EvalMid(args),
             "LEN" => FR(str(0).Length),
-            "TRIM" => FR_S(Regex.Replace(str(0).Trim(), @"\s+", " ")),
+            "TRIM" => FR_S(TrimExcelText(str(0))),
             "CLEAN" => FR_S(Regex.Replace(str(0), @"[\x00-\x1F]", "")),
             "UPPER" => FR_S(str(0).ToUpperInvariant()),
             "LOWER" => FR_S(str(0).ToLowerInvariant()),
@@ -380,6 +380,13 @@ internal partial class FormulaEvaluator
 
             _ => null
         };
+    }
+
+    internal static string TrimExcelText(string value)
+    {
+        // Excel TRIM only treats ASCII space (U+0020) as removable whitespace.
+        // Tabs, line breaks, and non-breaking spaces are significant cell text.
+        return Regex.Replace(value.Trim(' '), " {2,}", " ");
     }
 
     // BITAND/BITOR/BITXOR — operands are non-negative integers below 2^48.

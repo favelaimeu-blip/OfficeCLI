@@ -3,7 +3,6 @@
 
 using System.CommandLine;
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using System.Text;
 using OfficeCli.Core;
 using OfficeCli.Handlers;
@@ -116,13 +115,19 @@ static partial class CommandBuilder
 
         // ==================== __resident-serve__ (internal, hidden) ====================
         var serveFileArg = new Argument<FileInfo>("file") { Description = "Office document path (required even with open/close mode)" };
+        var serveIdleSecondsOption = new Option<int?>("--idle-seconds") { Hidden = true };
         var serveCommand = new Command("__resident-serve__", "Internal: run resident server (do not call directly)");
         serveCommand.Hidden = true;
         serveCommand.Add(serveFileArg);
+        serveCommand.Add(serveIdleSecondsOption);
 
         serveCommand.SetAction(result =>
         {
             var file = result.GetValue(serveFileArg)!;
+            var idleSeconds = result.GetValue(serveIdleSecondsOption);
+            if (idleSeconds.HasValue)
+                Environment.SetEnvironmentVariable(
+                    "OFFICECLI_RESIDENT_IDLE_SECONDS", idleSeconds.Value.ToString());
             // Per-file singleton guard. TryResident's probe-then-spawn has an
             // inherent race: N clients probing an un-owned file concurrently
             // all fail the ping and all spawn a resident. Each spawned server
@@ -227,16 +232,12 @@ static partial class CommandBuilder
             return false;
         }
 
-        // On Windows, .NET's UseShellExecute=false always calls CreateProcess
-        // with bInheritHandles=TRUE (even without explicit redirects), which
-        // leaks the caller's pipe handles into the resident child.  When the
-        // caller's stdout is a pipe ($(), | cat, CI, SDK), the pipe never
-        // gets EOF until the resident exits (~60s idle), blocking the caller.
-        //
-        // Fix: temporarily mark our own std handles as non-inheritable before
-        // spawning, then restore.  This prevents the shell's pipe handles
-        // from leaking into the resident while still allowing .NET's internal
-        // handle plumbing to work.
+        // On Windows, UseShellExecute=false can leak duplicates of the caller's
+        // redirected standard handles even after GetStdHandle's inherit flag is
+        // cleared. PowerShell then waits for EOF until the resident's 60-second
+        // idle exit. ShellExecute starts the background process without those
+        // pipeline handles. The idle timeout travels as an internal argument,
+        // because ProcessStartInfo.Environment requires UseShellExecute=false.
         //
         // On macOS/Linux, posix_spawn inherits fds unless the child's
         // stdout/stderr are explicitly redirected.  RedirectStandardOutput /
@@ -251,43 +252,25 @@ static partial class CommandBuilder
         // would split into stray argv and the resident would reject startup.
         // ArgumentList passes argv losslessly. Matches BlankDocCreator /
         // FormatHandlerSession, which fork this same exe the same way.
+        bool useShellExecute = OperatingSystem.IsWindows();
         var startInfo = new ProcessStartInfo
         {
             FileName = exePath,
             ArgumentList = { "__resident-serve__", filePath },
-            UseShellExecute = false,
+            UseShellExecute = useShellExecute,
             CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
+            WindowStyle = ProcessWindowStyle.Hidden,
+            RedirectStandardOutput = !useShellExecute,
+            RedirectStandardError = !useShellExecute
         };
 
         if (idleSeconds.HasValue)
-            startInfo.Environment["OFFICECLI_RESIDENT_IDLE_SECONDS"] = idleSeconds.Value.ToString();
-
-        // Prevent the shell's pipe handles from leaking into the resident.
-        bool isWindows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
-        nint hStdOut = 0, hStdErr = 0, hStdIn = 0;
-        if (isWindows)
         {
-            hStdOut = GetStdHandle(STD_OUTPUT_HANDLE);
-            hStdErr = GetStdHandle(STD_ERROR_HANDLE);
-            hStdIn  = GetStdHandle(STD_INPUT_HANDLE);
-            SetHandleInformation(hStdOut, HANDLE_FLAG_INHERIT, 0);
-            SetHandleInformation(hStdErr, HANDLE_FLAG_INHERIT, 0);
-            SetHandleInformation(hStdIn,  HANDLE_FLAG_INHERIT, 0);
+            startInfo.ArgumentList.Add("--idle-seconds");
+            startInfo.ArgumentList.Add(idleSeconds.Value.ToString());
         }
 
-        Process? process;
-        try { process = Process.Start(startInfo); }
-        finally
-        {
-            if (isWindows)
-            {
-                SetHandleInformation(hStdOut, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-                SetHandleInformation(hStdErr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-                SetHandleInformation(hStdIn,  HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-            }
-        }
+        var process = Process.Start(startInfo);
 
         if (process == null)
         {
@@ -306,7 +289,9 @@ static partial class CommandBuilder
             }
             if (process.HasExited)
             {
-                var stderr = process.StandardError.ReadToEnd();
+                var stderr = startInfo.RedirectStandardError
+                    ? process.StandardError.ReadToEnd()
+                    : "";
                 // CONSISTENCY(cli-error-first-line): the resident process dumps its
                 // full call stack on a startup crash; surface only the first line
                 // (typically the exception message). The stack is still in the
@@ -327,20 +312,6 @@ static partial class CommandBuilder
         process.Dispose();
         return false;
     }
-
-    // ==================== Win32 P/Invoke for handle inheritance control ==========
-
-    private const int STD_INPUT_HANDLE  = -10;
-    private const int STD_OUTPUT_HANDLE = -11;
-    private const int STD_ERROR_HANDLE  = -12;
-    private const uint HANDLE_FLAG_INHERIT = 0x00000001;
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern nint GetStdHandle(int nStdHandle);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetHandleInformation(nint hObject, uint dwMask, uint dwFlags);
 
     // ==================== Helper: try forwarding to resident ====================
     //
